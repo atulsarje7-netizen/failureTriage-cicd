@@ -259,8 +259,9 @@ def summary_markdown(draft_report: DraftReport) -> str:
         lines.append("### Draft bugs")
         lines.append("")
         for draft in draft_report.drafts:
+            tags = f" [{', '.join(draft.tags)}]" if draft.tags else ""
             lines.append(
-                f"- **{draft.severity}** `{draft.label}` — {draft.title} "
+                f"- **{draft.severity}** `{draft.label}`{tags} — {draft.title} "
                 f"(confidence {draft.confidence:.2f})"
             )
         lines.append("")
@@ -269,9 +270,10 @@ def summary_markdown(draft_report: DraftReport) -> str:
         lines.append("")
         for draft in draft_report.skipped:
             reason = draft.skip_reason or "skipped"
+            tags = f" [{', '.join(draft.tags)}]" if draft.tags else ""
             extra = ""
             if draft.quarantine_recommendation:
                 extra = f" — {draft.quarantine_recommendation}"
-            lines.append(f"- `{draft.label}` ({reason}) — {draft.title}{extra}")
+            lines.append(f"- `{draft.label}`{tags} ({reason}) — {draft.title}{extra}")
         lines.append("")
     return "\n".join(lines)

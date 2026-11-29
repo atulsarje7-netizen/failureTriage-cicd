@@ -8,7 +8,15 @@ import xml.etree.ElementTree as ET
 from dataclasses import dataclass
 from pathlib import Path
 
-from faults.catalog import INSTALL_PACKAGE, ROOT, Scenario, get_scenario
+from faults.catalog import (
+    INSTALL_PACKAGE,
+    ROOT,
+    Pack,
+    Scenario,
+    get_pack,
+    get_scenario,
+    resolve_pack_scenarios,
+)
 
 SCENARIO_DIR = ROOT / "test-results" / "scenario"
 JUNIT_PATH = ROOT / "test-results" / "api" / "junit.xml"
@@ -86,6 +94,51 @@ def execute(scenario_id: str) -> int:
     return 0 if outcome.matched else 1
 
 
+def execute_pack(pack_id: str) -> int:
+    """Apply independent pack patches once, run API+UI, return 0 when expected fails land."""
+    pack = get_pack(pack_id)
+    scenarios = resolve_pack_scenarios(pack)
+    _prepare_dirs()
+    members = [
+        {
+            "id": scenario.id,
+            "label": scenario.label,
+            "tags": list(scenario.tags),
+            "summary": scenario.summary,
+        }
+        for scenario in scenarios
+    ]
+    (SCENARIO_DIR / "scenario.json").write_text(
+        json.dumps({**pack.to_public_dict(), "members_detail": members}, indent=2) + "\n"
+    )
+    created: list[str] = []
+    applied: list[Scenario] = []
+    env = _scenario_env(scenarios[0])
+    setup_failed = False
+    try:
+        for scenario in scenarios:
+            created.extend(_created_files(scenario))
+            _apply(scenario)
+            applied.append(scenario)
+        _write_pack_diff(tuple(created))
+        setup_failed = _run_pack_tests(env)
+    finally:
+        for scenario in reversed(applied):
+            _revert(scenario)
+    outcome = judge_pack(
+        pack,
+        scenarios,
+        parse_junit(JUNIT_PATH) if JUNIT_PATH.is_file() else None,
+        parse_playwright(UI_REPORT) if UI_REPORT.is_file() else None,
+        setup_failed=setup_failed,
+    )
+    (SCENARIO_DIR / "outcome.json").write_text(json.dumps(outcome.to_dict(), indent=2) + "\n")
+    print(f"pack {pack.id} matched={outcome.matched}")
+    for reason in outcome.reasons:
+        print(f"  {reason}")
+    return 0 if outcome.matched else 1
+
+
 def gate() -> int:
     """Print the outcome and exit 1 so a finished scenario stays a failed CI run."""
     path = SCENARIO_DIR / "outcome.json"
@@ -105,6 +158,68 @@ def gate() -> int:
         with open(summary, "a", encoding="utf-8") as handle:
             handle.write(f"## Fault scenario\n\n{message}\n")
     return 1
+
+
+def judge_pack(
+    pack: Pack,
+    scenarios: tuple[Scenario, ...],
+    api_cases: list[CaseResult] | None,
+    ui_cases: list[CaseResult] | None,
+    *,
+    setup_failed: bool,
+) -> Outcome:
+    """Match when member failures occur and non-conflicting control tests pass."""
+    reasons: list[str] = []
+    api_failed = tuple(case.name for case in api_cases or [] if case.failed)
+    ui_failed = tuple(case.name for case in ui_cases or [] if case.failed)
+    if setup_failed:
+        reasons.append("setup failed before tests finished")
+        return Outcome(
+            scenario_id=pack.id,
+            label="pack",
+            matched=False,
+            reasons=tuple(reasons),
+            api_failed=api_failed,
+            ui_failed=ui_failed,
+        )
+    api_expected_failed = {
+        test_id for scenario in scenarios for test_id in scenario.expect.api_failed
+    }
+    api_expected_passed = {
+        test_id for scenario in scenarios for test_id in scenario.expect.api_passed
+    } - api_expected_failed
+    ui_expected_failed = {
+        test_id for scenario in scenarios for test_id in scenario.expect.ui_failed
+    }
+    ui_expected_passed = {
+        test_id for scenario in scenarios for test_id in scenario.expect.ui_passed
+    } - ui_expected_failed
+    matched = True
+    if api_expected_failed or api_expected_passed:
+        matched = _judge_listed(
+            "api",
+            api_cases,
+            tuple(sorted(api_expected_failed)),
+            tuple(sorted(api_expected_passed)),
+            reasons,
+        ) and matched
+    if ui_expected_failed or ui_expected_passed:
+        matched = _judge_listed(
+            "ui",
+            ui_cases,
+            tuple(sorted(ui_expected_failed)),
+            tuple(sorted(ui_expected_passed)),
+            reasons,
+        ) and matched
+    labels = sorted({scenario.label for scenario in scenarios})
+    return Outcome(
+        scenario_id=pack.id,
+        label="+".join(labels),
+        matched=matched,
+        reasons=tuple(reasons),
+        api_failed=api_failed,
+        ui_failed=ui_failed,
+    )
 
 
 def judge(
@@ -383,6 +498,16 @@ def _write_diff(scenario: Scenario, created: tuple[str, ...]) -> None:
     if scenario.patch is None and not created:
         (SCENARIO_DIR / "scenario.diff").write_text("")
         return
+    _write_working_tree_diff(created)
+
+
+def _write_pack_diff(created: tuple[str, ...]) -> None:
+    """Save the combined pack diff after every member patch is applied."""
+    _write_working_tree_diff(created)
+
+
+def _write_working_tree_diff(created: tuple[str, ...]) -> None:
+    """Capture tracked and newly created fault paths into scenario.diff."""
     tracked = subprocess.run(
         [
             "git",
@@ -410,6 +535,44 @@ def _write_diff(scenario: Scenario, created: tuple[str, ...]) -> None:
         )
         parts.append(added.stdout)
     (SCENARIO_DIR / "scenario.diff").write_text("".join(parts))
+
+
+def _run_pack_tests(env: dict[str, str]) -> bool:
+    """Run the full API and UI suites for a multi-label pack."""
+    _run_pytest_full(env)
+    _run_playwright_full(env)
+    return False
+
+
+def _run_pytest_full(env: dict[str, str]) -> None:
+    """Run the full API suite and keep going on failure."""
+    subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "pytest",
+            "-q",
+            "--tb=line",
+            "--junitxml",
+            str(JUNIT_PATH),
+            "-m",
+            "app",
+            "tests/api",
+        ],
+        cwd=ROOT,
+        env=env,
+        check=False,
+    )
+
+
+def _run_playwright_full(env: dict[str, str]) -> None:
+    """Run the full Playwright suite and keep going on failure."""
+    subprocess.run(
+        ["npx", "playwright", "test"],
+        cwd=ROOT / "tests" / "ui",
+        env=env,
+        check=False,
+    )
 
 
 def _run_pretest_stage(scenario: Scenario, env: dict[str, str]) -> bool:

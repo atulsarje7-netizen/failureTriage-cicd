@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 from typing import Any
 
@@ -17,6 +18,7 @@ _STATUS_MAP: dict[str, TestStatus] = {
     "interrupted": "interrupted",
     "skipped": "skipped",
 }
+_ANSI_ESCAPE = re.compile(r"\x1b(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])")
 
 
 class PlaywrightJsonParser:
@@ -172,18 +174,25 @@ def _first_error(result: dict[str, Any]) -> tuple[str | None, str | None]:
             message = first.get("message")
             stack = first.get("stack")
             return (
-                str(message) if message is not None else None,
-                str(stack) if stack is not None else None,
+                _clean_text(message),
+                _clean_text(stack),
             )
     error = result.get("error")
     if isinstance(error, dict):
         message = error.get("message")
         stack = error.get("stack")
         return (
-            str(message) if message is not None else None,
-            str(stack) if stack is not None else None,
+            _clean_text(message),
+            _clean_text(stack),
         )
     return None, None
+
+
+def _clean_text(value: Any) -> str | None:
+    """Convert error fields to plain text without terminal color sequences."""
+    if value is None:
+        return None
+    return _ANSI_ESCAPE.sub("", str(value))
 
 
 def _duration_ms(value: Any) -> float | None:

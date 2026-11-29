@@ -351,6 +351,14 @@ def test_resolved_text_mismatch_is_not_a_missing_selector() -> None:
     )
     assert cause_tags(missing, []) == ["selector-not-found"]
 
+    blocked_by_server = (
+        "Error: expect(locator).toBeVisible() failed\n"
+        "Locator: getByTestId('order-placed')\n"
+        "Timeout: 5000ms exceeded\n"
+        "waiting for getByTestId('order-placed')"
+    )
+    assert cause_tags(blocked_by_server, [500]) == ["http-5xx"]
+
 
 def test_login_auth_outage_covers_later_ui_assertions() -> None:
     """A broken login explains a later cart-badge assertion when nothing else changed."""

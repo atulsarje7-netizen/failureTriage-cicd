@@ -72,6 +72,13 @@ Exit 0 means the failure matched the manifest. The command reverts the patch whe
 
 GitHub Actions workflow **Fault scenario** takes a scenario id. The run is red on purpose, including when the failure matched, so the run is a failed CI run with downloadable artifacts. `test-results/scenario/scenario.json` carries the expected label. `outcome.json` says whether it matched.
 
+**Label pack demo** (`.github/workflows/label-pack.yml`) stacks an independent product bug and UI test bug in one job (no env faults that fight product), runs API + UI, then `triage collect local` / `triage run` into one tagged `triage-report.md`. A sibling job covers `build_break` (lint). The combined report is the job summary and, on same-repository PRs, a comment.
+
+```bash
+python -m faults list-packs
+python -m faults execute-pack label-demo
+```
+
 ## Evidence collector
 
 The `triage` package turns a failed CI run into one evidence bundle JSON. It does not import from `app/` or `tests/`; paths and flow rules live in `triage.config.yaml`.

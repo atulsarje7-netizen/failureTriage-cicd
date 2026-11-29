@@ -1,0 +1,267 @@
+# One checkout HTTP 500 with an independent UI test failure, plus a build_break sibling.
+# Produces a single tagged triage report (labels + cause tags) as the job summary.
+
+name: Label pack demo
+
+on:
+  workflow_dispatch:
+    inputs:
+      pack:
+        description: Pack id from faults/manifest.yaml (python -m faults list-packs)
+        required: false
+        type: string
+        default: label-demo
+      engine:
+        description: Classifier engine (rules or llm)
+        required: false
+        type: string
+        default: rules
+  pull_request:
+    paths:
+      - "faults/**"
+      - ".github/workflows/label-pack.yml"
+      - "triage/**"
+      - "triage.config.yaml"
+
+permissions:
+  contents: read
+  pull-requests: write
+
+env:
+  APP_LOG_PATH: logs/app.log
+
+jobs:
+  multi-label:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Install Python dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[app,dev]"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: tests/ui/package-lock.json
+
+      - name: Install UI test dependencies
+        working-directory: tests/ui
+        run: npm ci
+
+      - name: Install Playwright Chromium
+        working-directory: tests/ui
+        run: npx playwright install --with-deps chromium
+
+      - name: Run multi-label pack
+        env:
+          PACK: ${{ inputs.pack || 'label-demo' }}
+        run: python -m faults execute-pack "$PACK" --ci
+        continue-on-error: true
+
+      - name: Triage collect and classify
+        if: always()
+        env:
+          ENGINE: ${{ inputs.engine || 'rules' }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+        run: |
+          mkdir -p bundles
+          triage collect local --out bundles/evidence_bundle.json
+          triage run \
+            --bundle bundles/evidence_bundle.json \
+            --config triage.config.yaml \
+            --engine "$ENGINE" \
+            --no-verify \
+            --out bundles/verdicts.json \
+            --drafts bundles/drafts.json \
+            --publish \
+            --dry-run
+          if [ -f bundles/triage-summary.md ]; then
+            cp bundles/triage-summary.md bundles/triage-report.md
+          else
+            echo "## Triage report" > bundles/triage-report.md
+            echo "" >> bundles/triage-report.md
+            echo "No summary was written." >> bundles/triage-report.md
+          fi
+          {
+            echo "## Label pack (multi-label tests)"
+            echo ""
+            cat bundles/triage-report.md
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload multi-label artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: label-pack-multi
+          path: |
+            bundles/
+            test-results/
+            logs/
+            tests/ui/test-results/
+            tests/ui/playwright-report/
+          if-no-files-found: warn
+
+      - name: Keep the run red
+        if: always()
+        run: python -m faults gate
+
+  build-break:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Install Python dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[app,dev]"
+
+      - name: Run build_break lint scenario
+        run: python -m faults execute build-lint-app --ci
+        continue-on-error: true
+
+      - name: Triage collect and classify
+        if: always()
+        env:
+          ENGINE: ${{ inputs.engine || 'rules' }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+        run: |
+          mkdir -p bundles
+          triage collect local --out bundles/evidence_bundle.json
+          triage run \
+            --bundle bundles/evidence_bundle.json \
+            --config triage.config.yaml \
+            --engine "$ENGINE" \
+            --no-verify \
+            --out bundles/verdicts.json \
+            --drafts bundles/drafts.json \
+            --publish \
+            --dry-run
+          if [ -f bundles/triage-summary.md ]; then
+            cp bundles/triage-summary.md bundles/triage-report.md
+          else
+            echo "## Triage report" > bundles/triage-report.md
+            echo "" >> bundles/triage-report.md
+            echo "No summary was written." >> bundles/triage-report.md
+          fi
+          {
+            echo "## Label pack (build_break sibling)"
+            echo ""
+            cat bundles/triage-report.md
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload build-break artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: label-pack-build
+          path: |
+            bundles/
+            test-results/
+            logs/
+          if-no-files-found: warn
+
+      - name: Keep the run red
+        if: always()
+        run: python -m faults gate
+
+  tagged-report:
+    needs: [multi-label, build-break]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download multi-label report
+        uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          name: label-pack-multi
+          path: multi
+
+      - name: Download build-break report
+        uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          name: label-pack-build
+          path: build
+
+      - name: Merge tagged triage report
+        if: always()
+        run: |
+          mkdir -p report
+          {
+            echo "# Multi-label triage report"
+            echo ""
+            echo "Independent product/test failures in one job, plus a build_break lint sibling."
+            echo "Env faults (for example payment down) are intentionally omitted so they do not mask product bugs."
+            echo ""
+            echo "## Multi-label tests"
+            echo ""
+            if [ -f multi/bundles/triage-report.md ]; then
+              cat multi/bundles/triage-report.md
+            else
+              echo "_missing multi-label triage-report.md_"
+            fi
+            echo ""
+            echo "## Build break sibling"
+            echo ""
+            if [ -f build/bundles/triage-report.md ]; then
+              cat build/bundles/triage-report.md
+            else
+              echo "_missing build-break triage-report.md_"
+            fi
+          } > report/triage-report.md
+          cp multi/bundles/verdicts.json report/verdicts-multi.json 2>/dev/null || true
+          cp multi/bundles/drafts.json report/drafts-multi.json 2>/dev/null || true
+          cp build/bundles/verdicts.json report/verdicts-build.json 2>/dev/null || true
+          cp build/bundles/drafts.json report/drafts-build.json 2>/dev/null || true
+          cat report/triage-report.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload combined report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: label-pack-report
+          path: report/
+
+      - name: Comment on pull request
+        if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork == false
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require('fs');
+            const body = fs.readFileSync('report/triage-report.md', 'utf8');
+            const marker = '<!-- label-pack-triage-report -->';
+            const text = `${marker}\n${body}`;
+            const { data: comments } = await github.rest.issues.listComments({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: context.issue.number,
+            });
+            const existing = comments.find((comment) => comment.body?.includes(marker));
+            if (existing) {
+              await github.rest.issues.updateComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                comment_id: existing.id,
+                body: text,
+              });
+            } else {
+              await github.rest.issues.createComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: context.issue.number,
+                body: text,
+              });
+            }

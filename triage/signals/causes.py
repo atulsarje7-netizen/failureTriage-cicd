@@ -67,7 +67,9 @@ def cause_tags(text: str, statuses: list[int]) -> list[str]:
     """Return ordered cause tags for one failure's text and status codes."""
     tags: list[str] = []
     short = _SHORT_TIMEOUT.search(text) or re.search(r"Timeout\s+(\d+)ms", text)
-    selector = _SELECTOR.search(text) is not None
+    selector = _SELECTOR.search(text) is not None and not any(
+        500 <= code <= 599 for code in statuses
+    )
     assertion = _ASSERTION.search(text) is not None
     if selector and assertion and _RESOLVED.search(text):
         selector = False

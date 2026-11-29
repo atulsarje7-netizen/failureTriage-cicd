@@ -5,8 +5,15 @@ import subprocess
 from collections import Counter
 from pathlib import Path
 
-from faults.catalog import ROOT, get_scenario, load_scenarios
-from faults.runner import CaseResult, judge, parse_junit, parse_playwright
+from faults.catalog import (
+    ROOT,
+    get_pack,
+    get_scenario,
+    load_packs,
+    load_scenarios,
+    resolve_pack_scenarios,
+)
+from faults.runner import CaseResult, judge, judge_pack, parse_junit, parse_playwright
 
 
 def test_manifest_has_ten_scenarios_per_label() -> None:
@@ -67,6 +74,65 @@ def test_each_patch_applies_and_reverts() -> None:
             subprocess.run(["git", "apply", "-R", path], cwd=ROOT, check=False)
             raise
         assert not (ROOT / "tests" / "ui" / "specs" / "order-flag.spec.ts").exists()
+
+
+def test_label_demo_pack_stacks_independent_patches() -> None:
+    """The demo pack mixes product and test patches without env/service faults."""
+    packs = load_packs()
+    assert any(pack.id == "label-demo" for pack in packs)
+    pack = get_pack("label-demo")
+    scenarios = resolve_pack_scenarios(pack)
+    labels = {scenario.label for scenario in scenarios}
+    assert labels == {"product_bug", "test_bug"}
+    assert all(scenario.stage == "test" for scenario in scenarios)
+    assert all(not scenario.env and not scenario.services for scenario in scenarios)
+    applied: list[str] = []
+    try:
+        for scenario in scenarios:
+            path = str(ROOT / "faults" / scenario.patch)
+            applied.append(path)
+            subprocess.run(["git", "apply", path], cwd=ROOT, check=True)
+    finally:
+        for path in reversed(applied):
+            subprocess.run(["git", "apply", "-R", path], cwd=ROOT, check=False)
+
+
+def test_judge_pack_requires_each_member_failure() -> None:
+    """A pack checks expected failures and non-conflicting control-test passes."""
+    pack = get_pack("label-demo")
+    scenarios = resolve_pack_scenarios(pack)
+    api_failed = {name for scenario in scenarios for name in scenario.expect.api_failed}
+    ui_failed = {name for scenario in scenarios for name in scenario.expect.ui_failed}
+    api_passed = {
+        name for scenario in scenarios for name in scenario.expect.api_passed
+    } - api_failed
+    ui_passed = {
+        name for scenario in scenarios for name in scenario.expect.ui_passed
+    } - ui_failed
+    api = [*(CaseResult(name, True) for name in api_failed)]
+    api.extend(CaseResult(name, False) for name in api_passed)
+    ui = [*(CaseResult(name, True) for name in ui_failed)]
+    ui.extend(CaseResult(name, False) for name in ui_passed)
+    matched = judge_pack(pack, scenarios, api, ui, setup_failed=False)
+    assert matched.matched, matched.reasons
+
+    broken_control = judge_pack(
+        pack,
+        scenarios,
+        [CaseResult(name, failed=True) for name in api_failed | api_passed],
+        ui,
+        setup_failed=False,
+    )
+    assert not broken_control.matched
+
+    missing = judge_pack(
+        pack,
+        scenarios,
+        [CaseResult(name, True) for name in api_failed],
+        ui,
+        setup_failed=False,
+    )
+    assert not missing.matched
 
 
 def test_judge_accepts_the_listed_results() -> None:

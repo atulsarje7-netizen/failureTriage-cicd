@@ -1074,3 +1074,10 @@ scenarios:
     ui: skip
   expect: {}
   patch: scenarios/env-docker-pull.patch
+# Multi-label packs: independent patches in one checkout (no env faults that fight product).
+packs:
+- id: label-demo
+  summary: Checkout HTTP 500 plus an independent UI test bug for one tagged report.
+  members:
+  - product-checkout-500
+  - test-ui-locator-catalog-heading

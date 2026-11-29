@@ -117,6 +117,94 @@ def get_scenario(scenario_id: str, path: Path | None = None) -> Scenario:
     raise ValueError(f"unknown scenario {scenario_id}. Known ids: {known}")
 
 
+@dataclass(frozen=True)
+class Pack:
+    """Several independent scenarios applied together for one multi-label run."""
+
+    id: str
+    summary: str
+    members: tuple[str, ...]
+
+    def to_public_dict(self) -> dict[str, object]:
+        """Return pack metadata stored with a multi-label run."""
+        return {
+            "id": self.id,
+            "summary": self.summary,
+            "members": list(self.members),
+            "kind": "pack",
+        }
+
+
+def load_packs(path: Path | None = None) -> tuple[Pack, ...]:
+    """Load multi-label packs from the manifest."""
+    manifest = path or MANIFEST_PATH
+    raw = yaml.safe_load(manifest.read_text())
+    if not isinstance(raw, dict):
+        raise ValueError("manifest root must be a mapping")
+    entries = raw.get("packs") or []
+    if not isinstance(entries, list):
+        raise ValueError("manifest packs must be a list")
+    scenarios = {item.id: item for item in load_scenarios(manifest)}
+    packs = tuple(_pack(entry, scenarios) for entry in entries)
+    ids = [item.id for item in packs]
+    if len(ids) != len(set(ids)):
+        raise ValueError("pack ids must be unique")
+    return packs
+
+
+def get_pack(pack_id: str, path: Path | None = None) -> Pack:
+    """Return one pack by id."""
+    if not _ID.fullmatch(pack_id):
+        raise ValueError(f"invalid pack id: {pack_id}")
+    packs = load_packs(path)
+    for pack in packs:
+        if pack.id == pack_id:
+            return pack
+    known = ", ".join(item.id for item in packs) or "(none)"
+    raise ValueError(f"unknown pack {pack_id}. Known ids: {known}")
+
+
+def resolve_pack_scenarios(pack: Pack, path: Path | None = None) -> tuple[Scenario, ...]:
+    """Load pack members and reject env or stage mixes that fight each other."""
+    scenarios = tuple(get_scenario(member, path) for member in pack.members)
+    if not scenarios:
+        raise ValueError(f"{pack.id}: pack has no members")
+    for scenario in scenarios:
+        if scenario.stage != "test":
+            raise ValueError(f"{pack.id}: member {scenario.id} is stage {scenario.stage}")
+        if scenario.env or scenario.services:
+            raise ValueError(
+                f"{pack.id}: member {scenario.id} sets env/services; "
+                "packs only stack independent product/test patches"
+            )
+        if scenario.whole_run:
+            raise ValueError(f"{pack.id}: member {scenario.id} is a whole-run outage")
+        if scenario.patch is None:
+            raise ValueError(f"{pack.id}: member {scenario.id} needs a patch")
+    return scenarios
+
+
+def _pack(entry: object, scenarios: dict[str, Scenario]) -> Pack:
+    """Parse one pack entry and check that every member exists."""
+    data = _mapping(entry, "pack")
+    allowed = {"id", "summary", "members"}
+    unknown = set(data) - allowed
+    if unknown:
+        raise ValueError(f"unknown pack fields: {sorted(unknown)}")
+    pack_id = _text(data, "id")
+    if not _ID.fullmatch(pack_id):
+        raise ValueError(f"invalid pack id: {pack_id}")
+    members = _str_tuple(data.get("members"), f"{pack_id} members")
+    if not members:
+        raise ValueError(f"{pack_id}: members must be a non-empty list")
+    if len(members) != len(set(members)):
+        raise ValueError(f"{pack_id}: members must be unique")
+    missing = [member for member in members if member not in scenarios]
+    if missing:
+        raise ValueError(f"{pack_id}: unknown members {missing}")
+    return Pack(id=pack_id, summary=_text(data, "summary"), members=members)
+
+
 def _scenario(entry: object, base: Path) -> Scenario:
     """Parse one manifest entry."""
     data = _mapping(entry, "scenario")
