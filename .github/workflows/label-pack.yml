@@ -1,5 +1,5 @@
-# One checkout HTTP 500 with an independent UI test failure, plus a build_break sibling.
-# Produces a single tagged triage report (labels + cause tags) as the job summary.
+# One pipeline: independent product+test breaks, then a build_break lint demo,
+# ending in a single tagged triage-report.md (job summary + artifact).
 
 name: Label pack demo
 
@@ -16,6 +16,13 @@ on:
         required: false
         type: string
         default: rules
+  push:
+    branches: [main]
+    paths:
+      - "faults/**"
+      - ".github/workflows/label-pack.yml"
+      - "triage/**"
+      - "triage.config.yaml"
   pull_request:
     paths:
       - "faults/**"
@@ -31,9 +38,10 @@ env:
   APP_LOG_PATH: logs/app.log
 
 jobs:
-  multi-label:
+  demo:
+    name: Multi-label triage demo
     runs-on: ubuntu-latest
-    timeout-minutes: 40
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
 
@@ -60,19 +68,20 @@ jobs:
         working-directory: tests/ui
         run: npx playwright install --with-deps chromium
 
-      - name: Run multi-label pack
+      - name: Run multi-label pack (product + test)
+        id: pack
         env:
           PACK: ${{ inputs.pack || 'label-demo' }}
         run: python -m faults execute-pack "$PACK" --ci
         continue-on-error: true
 
-      - name: Triage collect and classify
+      - name: Triage multi-label failures
         if: always()
         env:
           ENGINE: ${{ inputs.engine || 'rules' }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
         run: |
-          mkdir -p bundles
+          mkdir -p report/multi bundles
           triage collect local --out bundles/evidence_bundle.json
           triage run \
             --bundle bundles/evidence_bundle.json \
@@ -84,61 +93,35 @@ jobs:
             --publish \
             --dry-run
           if [ -f bundles/triage-summary.md ]; then
-            cp bundles/triage-summary.md bundles/triage-report.md
+            cp bundles/triage-summary.md report/multi/triage-report.md
           else
-            echo "## Triage report" > bundles/triage-report.md
-            echo "" >> bundles/triage-report.md
-            echo "No summary was written." >> bundles/triage-report.md
+            printf '%s\n' "## Triage report" "" "No summary was written." \
+              > report/multi/triage-report.md
           fi
-          {
-            echo "## Label pack (multi-label tests)"
-            echo ""
-            cat bundles/triage-report.md
-          } >> "$GITHUB_STEP_SUMMARY"
+          cp bundles/verdicts.json report/multi/verdicts.json 2>/dev/null || true
+          cp bundles/drafts.json report/multi/drafts.json 2>/dev/null || true
+          cp bundles/evidence_bundle.json report/multi/evidence_bundle.json 2>/dev/null || true
 
-      - name: Upload multi-label artifacts
+      - name: Reset artifacts for build_break sibling
         if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: label-pack-multi
-          path: |
-            bundles/
-            test-results/
-            logs/
-            tests/ui/test-results/
-            tests/ui/playwright-report/
-          if-no-files-found: warn
-
-      - name: Keep the run red
-        if: always()
-        run: python -m faults gate
-
-  build-break:
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@v4
-
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.13"
-
-      - name: Install Python dependencies
         run: |
-          python -m pip install --upgrade pip
-          python -m pip install -e ".[app,dev]"
+          rm -rf bundles test-results/scenario test-results/api
+          rm -f logs/lint.log logs/install.log logs/build.log logs/setup.log
+          mkdir -p bundles test-results/api test-results/scenario logs
 
       - name: Run build_break lint scenario
+        id: build
+        if: always()
         run: python -m faults execute build-lint-app --ci
         continue-on-error: true
 
-      - name: Triage collect and classify
+      - name: Triage build_break
         if: always()
         env:
           ENGINE: ${{ inputs.engine || 'rules' }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
         run: |
-          mkdir -p bundles
+          mkdir -p report/build bundles
           triage collect local --out bundles/evidence_bundle.json
           triage run \
             --bundle bundles/evidence_bundle.json \
@@ -150,93 +133,57 @@ jobs:
             --publish \
             --dry-run
           if [ -f bundles/triage-summary.md ]; then
-            cp bundles/triage-summary.md bundles/triage-report.md
+            cp bundles/triage-summary.md report/build/triage-report.md
           else
-            echo "## Triage report" > bundles/triage-report.md
-            echo "" >> bundles/triage-report.md
-            echo "No summary was written." >> bundles/triage-report.md
+            printf '%s\n' "## Triage report" "" "No summary was written." \
+              > report/build/triage-report.md
           fi
-          {
-            echo "## Label pack (build_break sibling)"
-            echo ""
-            cat bundles/triage-report.md
-          } >> "$GITHUB_STEP_SUMMARY"
+          cp bundles/verdicts.json report/build/verdicts.json 2>/dev/null || true
+          cp bundles/drafts.json report/build/drafts.json 2>/dev/null || true
+          cp bundles/evidence_bundle.json report/build/evidence_bundle.json 2>/dev/null || true
 
-      - name: Upload build-break artifacts
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: label-pack-build
-          path: |
-            bundles/
-            test-results/
-            logs/
-          if-no-files-found: warn
-
-      - name: Keep the run red
-        if: always()
-        run: python -m faults gate
-
-  tagged-report:
-    needs: [multi-label, build-break]
-    if: always()
-    runs-on: ubuntu-latest
-    steps:
-      - name: Download multi-label report
-        uses: actions/download-artifact@v4
-        continue-on-error: true
-        with:
-          name: label-pack-multi
-          path: multi
-
-      - name: Download build-break report
-        uses: actions/download-artifact@v4
-        continue-on-error: true
-        with:
-          name: label-pack-build
-          path: build
-
-      - name: Merge tagged triage report
+      - name: Write single tagged triage report
         if: always()
         run: |
-          mkdir -p report
           {
             echo "# Multi-label triage report"
             echo ""
-            echo "Independent product/test failures in one job, plus a build_break lint sibling."
-            echo "Env faults (for example payment down) are intentionally omitted so they do not mask product bugs."
+            echo "One pipeline: product + test breaks in one checkout, then a build_break lint demo."
+            echo "Env faults (for example payment down) are omitted so they do not mask product bugs."
             echo ""
-            echo "## Multi-label tests"
+            echo "## Multi-label tests (\`label-demo\` pack)"
             echo ""
-            if [ -f multi/bundles/triage-report.md ]; then
-              cat multi/bundles/triage-report.md
+            if [ -f report/multi/triage-report.md ]; then
+              cat report/multi/triage-report.md
             else
               echo "_missing multi-label triage-report.md_"
             fi
             echo ""
-            echo "## Build break sibling"
+            echo "## Build break (\`build-lint-app\`)"
             echo ""
-            if [ -f build/bundles/triage-report.md ]; then
-              cat build/bundles/triage-report.md
+            if [ -f report/build/triage-report.md ]; then
+              cat report/build/triage-report.md
             else
               echo "_missing build-break triage-report.md_"
             fi
           } > report/triage-report.md
-          cp multi/bundles/verdicts.json report/verdicts-multi.json 2>/dev/null || true
-          cp multi/bundles/drafts.json report/drafts-multi.json 2>/dev/null || true
-          cp build/bundles/verdicts.json report/verdicts-build.json 2>/dev/null || true
-          cp build/bundles/drafts.json report/drafts-build.json 2>/dev/null || true
           cat report/triage-report.md >> "$GITHUB_STEP_SUMMARY"
+          echo "Wrote report/triage-report.md"
 
-      - name: Upload combined report
+      - name: Upload demo artifacts
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: label-pack-report
-          path: report/
+          path: |
+            report/
+            tests/ui/test-results/
+            tests/ui/playwright-report/
+            logs/
+          if-no-files-found: warn
 
       - name: Comment on pull request
-        if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork == false
+        if: always() && github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork == false
         uses: actions/github-script@v7
         with:
           script: |
@@ -265,3 +212,10 @@ jobs:
                 body: text,
               });
             }
+
+      - name: Keep the demo run red
+        if: always()
+        run: |
+          echo "Pack step conclusion: ${{ steps.pack.outcome }}"
+          echo "Build step conclusion: ${{ steps.build.outcome }}"
+          python -m faults gate
