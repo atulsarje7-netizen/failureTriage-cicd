@@ -72,7 +72,7 @@ Exit 0 means the failure matched the manifest. The command reverts the patch whe
 
 GitHub Actions workflow **Fault scenario** takes a scenario id. The run is red on purpose, including when the failure matched, so the run is a failed CI run with downloadable artifacts. `test-results/scenario/scenario.json` carries the expected label. `outcome.json` says whether it matched.
 
-**Label pack demo** (`.github/workflows/label-pack.yml`) is one pipeline that stacks independent product and test patches (no env faults that fight product), runs API + UI, triages them, then runs a `build_break` lint demo and writes a single tagged `triage-report.md` (job summary + artifact). It runs on push/PR to the fault/triage paths, or via **Actions → Label pack demo → Run workflow**.
+**Label pack demo** (`.github/workflows/label-pack.yml`) is one pipeline that stacks independent product and test patches (no env faults that fight product), runs API + UI, triages them, then runs a `build_break` lint demo and writes a single tagged `triage-report.md` (job summary + artifact). The workflow finishes **green** when the injected failures matched and the report was written (it does not use `--ci` / `faults gate`). It runs on push/PR to the fault/triage paths, or via **Actions → Label pack demo → Run workflow**.
 
 ```bash
 python -m faults list-packs

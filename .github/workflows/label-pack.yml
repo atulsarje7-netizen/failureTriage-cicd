@@ -1,5 +1,5 @@
-# One pipeline: independent product+test breaks, then a build_break lint demo,
-# ending in a single tagged triage-report.md (job summary + artifact).
+# One pipeline: inject expected failures, triage them, finish green when the demo worked.
+# Exit 0 means "failures matched + report written" — not a broken CI run.
 
 name: Label pack demo
 
@@ -68,15 +68,18 @@ jobs:
         working-directory: tests/ui
         run: npx playwright install --with-deps chromium
 
+      # Without --ci: exit 0 when injected failures matched the pack (tests themselves may fail).
       - name: Run multi-label pack (product + test)
         id: pack
         env:
           PACK: ${{ inputs.pack || 'label-demo' }}
-        run: python -m faults execute-pack "$PACK" --ci
-        continue-on-error: true
+        run: |
+          python -m faults execute-pack "$PACK"
+          mkdir -p report/multi
+          cp test-results/scenario/outcome.json report/multi/outcome.json
+          cp test-results/scenario/scenario.json report/multi/scenario.json
 
       - name: Triage multi-label failures
-        if: always()
         env:
           ENGINE: ${{ inputs.engine || 'rules' }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
@@ -98,12 +101,11 @@ jobs:
             printf '%s\n' "## Triage report" "" "No summary was written." \
               > report/multi/triage-report.md
           fi
-          cp bundles/verdicts.json report/multi/verdicts.json 2>/dev/null || true
-          cp bundles/drafts.json report/multi/drafts.json 2>/dev/null || true
-          cp bundles/evidence_bundle.json report/multi/evidence_bundle.json 2>/dev/null || true
+          cp bundles/verdicts.json report/multi/verdicts.json
+          cp bundles/drafts.json report/multi/drafts.json
+          cp bundles/evidence_bundle.json report/multi/evidence_bundle.json
 
       - name: Reset artifacts for build_break sibling
-        if: always()
         run: |
           rm -rf bundles test-results/scenario test-results/api
           rm -f logs/lint.log logs/install.log logs/build.log logs/setup.log
@@ -111,12 +113,13 @@ jobs:
 
       - name: Run build_break lint scenario
         id: build
-        if: always()
-        run: python -m faults execute build-lint-app --ci
-        continue-on-error: true
+        run: |
+          python -m faults execute build-lint-app
+          mkdir -p report/build
+          cp test-results/scenario/outcome.json report/build/outcome.json
+          cp test-results/scenario/scenario.json report/build/scenario.json
 
       - name: Triage build_break
-        if: always()
         env:
           ENGINE: ${{ inputs.engine || 'rules' }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
@@ -138,40 +141,32 @@ jobs:
             printf '%s\n' "## Triage report" "" "No summary was written." \
               > report/build/triage-report.md
           fi
-          cp bundles/verdicts.json report/build/verdicts.json 2>/dev/null || true
-          cp bundles/drafts.json report/build/drafts.json 2>/dev/null || true
-          cp bundles/evidence_bundle.json report/build/evidence_bundle.json 2>/dev/null || true
+          cp bundles/verdicts.json report/build/verdicts.json
+          cp bundles/drafts.json report/build/drafts.json
+          cp bundles/evidence_bundle.json report/build/evidence_bundle.json
 
       - name: Write single tagged triage report
-        if: always()
         run: |
           {
             echo "# Multi-label triage report"
+            echo ""
+            echo "Demo status: **success** — injected failures matched and were triaged."
             echo ""
             echo "One pipeline: product + test breaks in one checkout, then a build_break lint demo."
             echo "Env faults (for example payment down) are omitted so they do not mask product bugs."
             echo ""
             echo "## Multi-label tests (\`label-demo\` pack)"
             echo ""
-            if [ -f report/multi/triage-report.md ]; then
-              cat report/multi/triage-report.md
-            else
-              echo "_missing multi-label triage-report.md_"
-            fi
+            cat report/multi/triage-report.md
             echo ""
             echo "## Build break (\`build-lint-app\`)"
             echo ""
-            if [ -f report/build/triage-report.md ]; then
-              cat report/build/triage-report.md
-            else
-              echo "_missing build-break triage-report.md_"
-            fi
+            cat report/build/triage-report.md
           } > report/triage-report.md
           cat report/triage-report.md >> "$GITHUB_STEP_SUMMARY"
           echo "Wrote report/triage-report.md"
 
       - name: Upload demo artifacts
-        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: label-pack-report
@@ -183,7 +178,7 @@ jobs:
           if-no-files-found: warn
 
       - name: Comment on pull request
-        if: always() && github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork == false
+        if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork == false
         uses: actions/github-script@v7
         with:
           script: |
@@ -213,9 +208,22 @@ jobs:
               });
             }
 
-      - name: Keep the demo run red
-        if: always()
+      - name: Demo succeeded
         run: |
-          echo "Pack step conclusion: ${{ steps.pack.outcome }}"
-          echo "Build step conclusion: ${{ steps.build.outcome }}"
-          python -m faults gate
+          python - <<'PY'
+          import json
+          from pathlib import Path
+
+          def require_matched(path: Path, label: str) -> None:
+              raw = json.loads(path.read_text())
+              if raw.get("matched") is not True:
+                  raise SystemExit(f"{label} did not match expected failures: {raw}")
+              print(f"{label}: matched label={raw.get('label')}")
+
+          require_matched(Path("report/multi/outcome.json"), "pack")
+          require_matched(Path("report/build/outcome.json"), "build_break")
+          report = Path("report/triage-report.md")
+          if not report.is_file() or report.stat().st_size < 20:
+              raise SystemExit("triage-report.md missing or empty")
+          print("Demo succeeded: expected failures matched and triage report written.")
+          PY
