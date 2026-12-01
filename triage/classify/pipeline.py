@@ -29,11 +29,12 @@ def run_rules(
     config: TriageConfig | None = None,
     *,
     verify: bool | None = None,
+    history: object | None = None,
 ) -> tuple[VerdictReport, RunTrace]:
     """Classify one bundle with rules, then attach verification and confidence."""
     cfg = config or load_config()
     tracer = Tracer()
-    decisions = classify_bundle(bundle, cfg, tracer)
+    decisions = classify_bundle(bundle, cfg, tracer, history=history)
     verdicts = [_to_verdict(item, bundle) for item in decisions]
     report = VerdictReport(
         agent_version=__version__,
@@ -56,7 +57,7 @@ def run_classify(
     """Classify with rules or LLM, then attach verification and confidence."""
     cfg = config or load_config()
     if engine == "rules":
-        return run_rules(bundle, cfg, verify=verify)
+        return run_rules(bundle, cfg, verify=verify, history=history)
     if engine == "llm":
         from triage.llm.classify import run_llm
         from triage.llm.factory import build_llm_client
@@ -108,8 +109,18 @@ def _to_verdict(item: RuleVerdict, bundle: EvidenceBundle) -> Verdict:
     """Convert a rule decision into a versioned verdict with checked citations."""
     runner = _runner_up(item)
     verification = None
-    if item.same_run_retries:
-        verification = Verification(same_run_retries=item.same_run_retries)
+    if (
+        item.same_run_retries
+        or item.history_passes is not None
+        or item.history_failures is not None
+        or item.history_score is not None
+    ):
+        verification = Verification(
+            same_run_retries=item.same_run_retries,
+            history_passes=item.history_passes,
+            history_failures=item.history_failures,
+            history_score=item.history_score,
+        )
     return Verdict(
         test_id=item.test_id,
         test_ids=list(item.test_ids),

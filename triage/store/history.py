@@ -9,8 +9,12 @@ from typing import cast
 
 from triage.schemas.bundle import EvidenceBundle, TestResult
 from triage.schemas.history import (
+    FIVE_RUN_WINDOW,
+    FiveRunAssessment,
+    FiveRunPattern,
     FlakinessScore,
     HistoryOutcome,
+    PassFail,
     SignatureRecurrence,
     TestOutcomeRecord,
 )
@@ -18,6 +22,7 @@ from triage.schemas.verdict import VerdictReport
 from triage.signals.signature import signature_parts
 
 FAILED = frozenset({"failed", "timed_out", "interrupted"})
+MAIN_BRANCHES = frozenset({"main", "master"})
 
 
 def flakiness_score(passes: int, failures: int, *, total_runs: int | None = None) -> float:
@@ -26,6 +31,53 @@ def flakiness_score(passes: int, failures: int, *, total_runs: int | None = None
     if total <= 0:
         return 0.0
     return min(passes, failures) / total
+
+
+def is_inconsistent_history(score: FlakinessScore) -> bool:
+    """Return whether prior runs show both passes and failures for this test."""
+    return score.total_runs >= 2 and score.passes >= 1 and score.failures >= 1
+
+
+def classify_five_run_pattern(
+    sequence: list[PassFail],
+    signatures: list[str | None],
+) -> tuple[FiveRunPattern, int, bool]:
+    """Classify a P/F window ending in the current failure (oldest first)."""
+    if len(sequence) != FIVE_RUN_WINDOW or sequence[-1] != "F":
+        return "insufficient", 0, False
+    if len(signatures) != len(sequence):
+        return "insufficient", 0, False
+    transitions = sum(1 for left, right in zip(sequence, sequence[1:]) if left != right)
+    current_sig = signatures[-1]
+    signature_repeat = False
+    if current_sig:
+        for index, mark in enumerate(sequence[:-1]):
+            if mark != "F" or signatures[index] != current_sig:
+                continue
+            if any(item == "P" for item in sequence[index + 1 : -1]):
+                signature_repeat = True
+                break
+    if transitions >= 2 or signature_repeat:
+        return "flaky", transitions, signature_repeat
+    if all(mark == "F" for mark in sequence):
+        return "broken", transitions, signature_repeat
+    if transitions == 1 and sequence[0] == "P" and sequence[-1] == "F":
+        # Clean break: one or more passes, then only failures through the end.
+        first_fail = sequence.index("F")
+        if all(mark == "P" for mark in sequence[:first_fail]) and all(
+            mark == "F" for mark in sequence[first_fail:]
+        ):
+            return "regression", transitions, signature_repeat
+    return "insufficient", transitions, signature_repeat
+
+
+def _to_pass_fail(outcome: HistoryOutcome) -> PassFail | None:
+    """Map a stored outcome onto the 5-run P/F alphabet."""
+    if outcome in {"passed", "flaky"}:
+        return "P"
+    if outcome == "failed":
+        return "F"
+    return None
 
 
 class HistoryStore:
@@ -163,6 +215,111 @@ class HistoryStore:
                 best = score
         return best
 
+    def outcomes_for_test_on_branch(
+        self,
+        test_id: str,
+        *,
+        branch: str = "main",
+        limit: int = 50,
+        exclude_run_id: str | None = None,
+    ) -> list[TestOutcomeRecord]:
+        """Return recent outcomes for a test on one branch, newest first."""
+        wanted = sorted(MAIN_BRANCHES) if branch.lower() in MAIN_BRANCHES else [branch]
+        placeholders = ",".join("?" for _ in wanted)
+        exclusion = "AND run_id != ?" if exclude_run_id is not None else ""
+        params: tuple[object, ...] = (
+            (test_id, *[item.lower() for item in wanted], exclude_run_id, limit)
+            if exclude_run_id is not None
+            else (test_id, *[item.lower() for item in wanted], limit)
+        )
+        rows = self._conn.execute(
+            f"""
+            SELECT test_id, run_id, commit_sha, branch, outcome, signature, recorded_at
+            FROM test_outcomes
+            WHERE test_id = ?
+              AND lower(coalesce(branch, '')) IN ({placeholders})
+              {exclusion}
+            ORDER BY recorded_at DESC, rowid DESC
+            LIMIT ?
+            """,
+            params,
+        ).fetchall()
+        return [
+            TestOutcomeRecord(
+                test_id=row["test_id"],
+                run_id=row["run_id"],
+                commit_sha=row["commit_sha"],
+                branch=row["branch"],
+                outcome=cast(HistoryOutcome, str(row["outcome"])),
+                signature=row["signature"],
+                recorded_at=row["recorded_at"],
+            )
+            for row in rows
+        ]
+
+    def five_run_assessment(
+        self,
+        test_id: str,
+        *,
+        current_signature: str | None,
+        branch: str = "main",
+        current_run_id: str | None = None,
+    ) -> FiveRunAssessment:
+        """Classify the current failure using the 5-run rule on main history."""
+        prior = self.outcomes_for_test_on_branch(
+            test_id,
+            branch=branch,
+            limit=FIVE_RUN_WINDOW - 1,
+            exclude_run_id=current_run_id,
+        )
+        # Newest-first → oldest-first prior window, then append the current failure.
+        prior = list(reversed(prior))
+        marks: list[PassFail] = []
+        signatures: list[str | None] = []
+        for record in prior:
+            mark = _to_pass_fail(record.outcome)
+            if mark is None:
+                continue
+            marks.append(mark)
+            signatures.append(record.signature if mark == "F" else None)
+        marks.append("F")
+        signatures.append(current_signature)
+        if len(marks) > FIVE_RUN_WINDOW:
+            marks = marks[-FIVE_RUN_WINDOW:]
+            signatures = signatures[-FIVE_RUN_WINDOW:]
+        pattern, transitions, signature_repeat = classify_five_run_pattern(marks, signatures)
+        return FiveRunAssessment(
+            test_id=test_id,
+            pattern=pattern,
+            sequence=marks,
+            transitions=transitions,
+            signature_repeat=signature_repeat,
+            passes=sum(1 for mark in marks if mark == "P"),
+            failures=sum(1 for mark in marks if mark == "F"),
+        )
+
+    def best_five_run_assessment(
+        self,
+        test_ids: list[str],
+        *,
+        signatures_by_test: dict[str, str | None],
+        branch: str = "main",
+        current_run_id: str | None = None,
+    ) -> FiveRunAssessment | None:
+        """Return the strongest 5-run pattern among cluster test ids."""
+        priority = {"flaky": 3, "regression": 2, "broken": 1, "insufficient": 0}
+        best: FiveRunAssessment | None = None
+        for test_id in test_ids:
+            assessment = self.five_run_assessment(
+                test_id,
+                current_signature=signatures_by_test.get(test_id),
+                branch=branch,
+                current_run_id=current_run_id,
+            )
+            if best is None or priority[assessment.pattern] > priority[best.pattern]:
+                best = assessment
+        return best
+
     def signature_recurrence(self, signature: str) -> SignatureRecurrence:
         """Return how often a failure signature has been recorded."""
         row = self._conn.execute(
@@ -278,4 +435,4 @@ def _outcome_for_test(test: TestResult) -> HistoryOutcome:
 
 def _now() -> str:
     """Return an UTC ISO-8601 timestamp."""
-    return datetime.now(UTC).replace(microsecond=0).isoformat()
+    return datetime.now(UTC).isoformat(timespec="microseconds")

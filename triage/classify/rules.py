@@ -8,6 +8,7 @@ from dataclasses import dataclass, replace
 from triage.classify.recording import Tracer
 from triage.config import TriageConfig
 from triage.schemas.bundle import EvidenceBundle, FlowOutcome, LayerOutcome, TestResult
+from triage.schemas.history import FiveRunAssessment
 from triage.schemas.verdict import EvidenceCitation, PrimaryLabel
 from triage.signals.causes import cause_tags, http_statuses, looks_flaky, strong_environment
 from triage.signals.extract import Cluster, DiffFacts, cluster_signals, diff_facts, signal_for
@@ -17,6 +18,7 @@ from triage.signals.signature import (
     failure_text,
     never_passed,
     recovered,
+    signature_parts,
 )
 
 _CAUSE = frozenset(
@@ -87,6 +89,9 @@ class RuleVerdict:
     runner_up_label: str | None = None
     runner_up_confidence: float | None = None
     same_run_retries: str | None = None
+    history_passes: int | None = None
+    history_failures: int | None = None
+    history_score: float | None = None
 
     @property
     def test_id(self) -> str:
@@ -98,6 +103,7 @@ def classify_bundle(
     bundle: EvidenceBundle,
     config: TriageConfig,
     recorder: Tracer,
+    history: object | None = None,
 ) -> list[RuleVerdict]:
     """Label a bundle: one outage verdict, or one verdict per signature cluster."""
     failed_count = sum(1 for test in bundle.tests if test.status in FAILED_STATUSES)
@@ -123,32 +129,26 @@ def classify_bundle(
             box["output"] = {"verdicts": len(early_verdicts), "rules": rules}
         return early_verdicts
 
-    signals = [
+    # Same-run fail-then-pass is not flaky evidence; only hard failures are labelled.
+    failed_signals = [
         signal_for(test)
         for test in bundle.tests
-        if test.status in FAILED_STATUSES or recovered(test)
+        if test.status in FAILED_STATUSES and not recovered(test)
     ]
-    recovered_signals = [item for item in signals if recovered(item.test)]
-    failed_signals = [
-        item for item in signals if item.test.status in FAILED_STATUSES and not recovered(item.test)
-    ]
-    flaky_clusters = cluster_signals(recovered_signals)
+    recovered_count = sum(1 for test in bundle.tests if recovered(test))
     failed_clusters = cluster_signals(failed_signals)
     with recorder.step("cluster_failures", {"failed": len(failed_signals)}) as box:
         box["output"] = {
-            "clusters": len(failed_clusters) + len(flaky_clusters),
-            "recovered": len(recovered_signals),
+            "clusters": len(failed_clusters),
+            "recovered_ignored": recovered_count,
         }
-    verdicts: list[RuleVerdict] = []
-    for index, cluster in enumerate(flaky_clusters, start=1):
-        verdicts.append(_flaky_verdict(cluster, facts, bundle, f"f{index}"))
     pending = [
-        _label_cluster(cluster, facts, bundle, log_text, index)
+        _label_cluster(cluster, facts, bundle, log_text, index, history=history, config=config)
         for index, cluster in enumerate(failed_clusters, start=1)
     ]
     pending = _propagate_environment(pending, facts)
     pending = _propagate_login_environment(pending, facts)
-    verdicts.extend(_apply_threshold(pending, config.abstain_below))
+    verdicts = _apply_threshold(pending, config.abstain_below)
     with recorder.step("apply_rules", {"clusters": len(failed_clusters)}) as box:
         box["output"] = {"verdicts": len(verdicts), "rules": [item.rule for item in verdicts]}
     return verdicts
@@ -438,8 +438,11 @@ def _label_cluster(
     bundle: EvidenceBundle,
     log_text: str,
     index: int,
+    *,
+    history: object | None = None,
+    config: TriageConfig | None = None,
 ) -> RuleVerdict:
-    """Apply environment, never-passed, and layer-matrix rules to one cluster."""
+    """Apply environment, history-flaky, never-passed, and layer-matrix rules."""
     flow = _find_flow(bundle, cluster.flow_id)
     api_state = flow.api if flow is not None else "not_run"
     ui_state = flow.ui if flow is not None else "not_run"
@@ -467,6 +470,9 @@ def _label_cluster(
             note="dependency or configuration failure with no product or test diff",
             runner_up="product_bug",
         )
+    assessment = _five_run_assessment(cluster, history, bundle)
+    if assessment is not None and assessment.pattern == "flaky":
+        return _flaky_history_verdict(cluster, facts, flow, f"c{index}", assessment)
     never_passed_here = all(never_passed(item.test) for item in cluster.tests)
     if looks_flaky(cluster.causes, cluster.text) and never_passed_here:
         return _abstain(
@@ -475,7 +481,7 @@ def _label_cluster(
             flow,
             rule="abstain_never_passed",
             cluster_id=f"c{index}",
-            note="no passing attempt in this run, so this is not labelled flaky",
+            note="intermittent shape without a 5-run flaky pattern on main",
             guess=_guess(facts),
         )
     if _ui_saw_5xx(cluster, flow) and api_state == "passed" and _failed(ui_state):
@@ -488,7 +494,16 @@ def _label_cluster(
             note="UI saw HTTP 5xx while API tests on this flow passed",
             guess="product_bug",
         )
-    return _matrix(cluster, facts, flow, api_state, ui_state, f"c{index}")
+    verdict = _matrix(cluster, facts, flow, api_state, ui_state, f"c{index}")
+    if assessment is not None and assessment.pattern in {"regression", "broken"}:
+        tag = assessment.pattern
+        if tag not in verdict.tags:
+            verdict.tags = [*verdict.tags, tag]
+        if assessment.pattern == "regression":
+            verdict.rule = f"{verdict.rule}_regression"
+        else:
+            verdict.rule = f"{verdict.rule}_broken"
+    return verdict
 
 
 def _is_environment(
@@ -527,18 +542,8 @@ def _matrix(
     """Apply the UI-versus-API matrix for one flow."""
     both = _failed(api_state) and _failed(ui_state)
     if both:
-        if facts.only_tests:
-            return _decided(
-                cluster,
-                facts,
-                flow,
-                label="test_bug",
-                confidence=0.88,
-                rule="layer_both_test_diff",
-                cluster_id=cluster_id,
-                note="API and UI failed and the diff only changes tests",
-                runner_up="product_bug",
-            )
+        # Cross-layer failure is product signal even when the diff is tests-only:
+        # a tests-only change does not justify overriding both layers failing.
         return _decided(
             cluster,
             facts,
@@ -577,16 +582,15 @@ def _ui_only(
     """Label a UI failure whose API tests on the same flow passed or did not run."""
     if "selector-not-found" in cluster.causes:
         if facts.only_product_ui:
-            return _decided(
+            # Product UI diff is suggestive, but single-layer is not enough for product_bug.
+            return _abstain(
                 cluster,
                 facts,
                 flow,
-                label="product_bug",
-                confidence=0.88,
-                rule="layer_ui_selector_product",
+                rule="abstain_ui_selector_product",
                 cluster_id=cluster_id,
-                note="UI selector failed and the diff only changes product UI",
-                runner_up="test_bug",
+                note="UI selector failed with a product UI diff; need both layers for product_bug",
+                guess="product_bug",
             )
         return _decided(
             cluster,
@@ -611,25 +615,13 @@ def _ui_only(
             note="UI failed, the API passed, and the diff only changes tests",
             runner_up="product_bug",
         )
-    if facts.touches_product and not facts.touches_tests:
-        return _decided(
-            cluster,
-            facts,
-            flow,
-            label="product_bug",
-            confidence=0.86,
-            rule="layer_ui_product",
-            cluster_id=cluster_id,
-            note="UI failed and the diff changes product code the API tests do not cover",
-            runner_up="test_bug",
-        )
     return _abstain(
         cluster,
         facts,
         flow,
         rule="abstain_ui",
         cluster_id=cluster_id,
-        note="UI failed while the API passed and the diff does not decide the label",
+        note="UI failed while the API passed; product_bug requires both layers to fail",
         guess=_guess(facts),
     )
 
@@ -655,49 +647,73 @@ def _api_only(
             note=f"API failed, {ui_note}, and the diff only changes tests",
             runner_up="product_bug",
         )
-    if facts.touches_product and not facts.touches_tests:
-        return _decided(
-            cluster,
-            facts,
-            flow,
-            label="product_bug",
-            confidence=0.88,
-            rule="layer_api_product",
-            cluster_id=cluster_id,
-            note=f"API failed, {ui_note}, and the diff changes product code",
-            runner_up="test_bug",
-        )
     return _abstain(
         cluster,
         facts,
         flow,
         rule="abstain_api",
         cluster_id=cluster_id,
-        note=f"API failed and {ui_note}, without a diff that decides the label",
+        note=f"API failed and {ui_note}; product_bug requires both layers to fail",
         guess=_guess(facts),
     )
 
 
-def _flaky_verdict(
+def _five_run_assessment(
+    cluster: Cluster,
+    history: object | None,
+    bundle: EvidenceBundle,
+) -> FiveRunAssessment | None:
+    """Return the 5-run main-branch assessment for this failure cluster."""
+    if history is None or not hasattr(history, "best_five_run_assessment"):
+        return None
+    branch = (bundle.run.branch or "main").lower()
+    if branch not in {"main", "master"}:
+        return None
+    test_ids = [item.test.test_id for item in cluster.tests]
+    signatures = {
+        item.test.test_id: signature_parts(item.test)[0] or None for item in cluster.tests
+    }
+    assessment = history.best_five_run_assessment(
+        test_ids,
+        signatures_by_test=signatures,
+        branch="main",
+        current_run_id=bundle.run.run_id or "unknown",
+    )
+    return assessment if isinstance(assessment, FiveRunAssessment) else None
+
+
+def _flaky_history_verdict(
     cluster: Cluster,
     facts: DiffFacts,
-    bundle: EvidenceBundle,
+    flow: FlowOutcome | None,
     cluster_id: str,
+    assessment: FiveRunAssessment,
 ) -> RuleVerdict:
-    """Label a test that failed and then passed in this run."""
-    flow = _find_flow(bundle, cluster.flow_id)
+    """Label a failure that matches the 5-run flaky pattern on main."""
+    sequence = " -> ".join(assessment.sequence)
+    note = f"5-run flaky pattern on main ({sequence})"
+    if assessment.signature_repeat:
+        note += "; current signature matches an earlier failure after a pass"
     verdict = _decided(
         cluster,
         facts,
         flow,
         label="flaky_test",
         confidence=0.9,
-        rule="retry_recovered",
+        rule="history_five_run_flaky",
         cluster_id=cluster_id,
-        note="a later attempt passed in this run",
+        note=note,
         runner_up="test_bug",
     )
-    verdict.same_run_retries = "passed after a failed attempt"
+    verdict.history_passes = assessment.passes
+    verdict.history_failures = assessment.failures
+    verdict.history_score = (
+        min(assessment.passes, assessment.failures) / len(assessment.sequence)
+        if assessment.sequence
+        else 0.0
+    )
+    if "flaky" not in verdict.tags:
+        verdict.tags = [*verdict.tags, "flaky"]
     return verdict
 
 

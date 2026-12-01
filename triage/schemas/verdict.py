@@ -54,7 +54,7 @@ class RerunAttempt(BaseModel):
 
 
 class Verification(BaseModel):
-    """Rerun evidence from the same run, same SHA, and last green SHA."""
+    """Rerun and cross-run history evidence used to support labels."""
 
     same_sha_reruns: str | None = None
     last_green_sha: str | None = None
@@ -62,6 +62,9 @@ class Verification(BaseModel):
     last_green_commit: str | None = None
     same_sha_attempts: list[RerunAttempt] = Field(default_factory=list)
     last_green_attempts: list[RerunAttempt] = Field(default_factory=list)
+    history_passes: int | None = None
+    history_failures: int | None = None
+    history_score: float | None = None
     skipped_reason: str | None = None
 
 

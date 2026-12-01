@@ -108,9 +108,15 @@ def _verify_one(
     """Attach verification to one verdict without changing its label yet."""
     existing = verdict.verification or Verification()
     same_run = existing.same_run_retries
+    history_passes = existing.history_passes
+    history_failures = existing.history_failures
+    history_score = existing.history_score
     if not enabled:
         verification = Verification(
             same_run_retries=same_run,
+            history_passes=history_passes,
+            history_failures=history_failures,
+            history_score=history_score,
             skipped_reason="verify_disabled",
         )
         return verdict.model_copy(update={"verification": verification})
@@ -119,6 +125,9 @@ def _verify_one(
     if not test_ids:
         verification = Verification(
             same_run_retries=same_run,
+            history_passes=history_passes,
+            history_failures=history_failures,
+            history_score=history_score,
             skipped_reason="no_allowlisted_failed_tests",
         )
         return verdict.model_copy(update={"verification": verification})
@@ -160,6 +169,9 @@ def _verify_one(
         last_green_commit=last_green_commit,
         same_sha_attempts=same_attempts,
         last_green_attempts=last_green_attempts,
+        history_passes=history_passes,
+        history_failures=history_failures,
+        history_score=history_score,
         skipped_reason="; ".join(skip_bits) if skip_bits else None,
     )
     return verdict.model_copy(update={"verification": verification})

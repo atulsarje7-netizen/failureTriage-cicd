@@ -202,7 +202,17 @@ def test_verify_fills_same_sha_and_last_green_summaries() -> None:
 
 def test_last_green_pass_tags_regression() -> None:
     """A pass on the last green SHA tags a persistent failure as a regression."""
-    bundle = _bundle([_api_fail()])
+    # Both layers must fail for rules to label product_bug (single-layer abstains).
+    ui_fail = Result(
+        test_id="checkout.spec.ts > checkout places an order",
+        layer="ui",
+        flow_id="checkout",
+        status="failed",
+        file="checkout.spec.ts",
+        title="checkout places an order",
+        message="Error: expect(locator).toBeVisible() failed",
+    )
+    bundle = _bundle([_api_fail(), ui_fail])
     report, _ = run_rules(bundle, TriageConfig(abstain_below=0.5), verify=False)
 
     class SplitRunner:
@@ -265,7 +275,7 @@ def test_mixed_same_sha_supports_flaky() -> None:
 
 
 def test_flaky_without_rerun_evidence_abstains() -> None:
-    """flaky_test without same-run or mixed same-SHA evidence becomes needs_human."""
+    """flaky_test without history or mixed same-SHA evidence becomes needs_human."""
     verdict = Verdict(
         test_id="t",
         test_ids=["t"],
@@ -284,6 +294,30 @@ def test_flaky_without_rerun_evidence_abstains() -> None:
     )
     assert scored.label == "needs_human"
     assert "_flaky_without_rerun" in scored.rule
+
+
+def test_history_pattern_supports_flaky() -> None:
+    """Cross-run pass/fail counts are enough evidence for flaky_test."""
+    verification = Verification(history_passes=3, history_failures=2, history_score=0.4)
+    assert has_flaky_rerun_evidence(verification)
+    verdict = Verdict(
+        test_id="t",
+        test_ids=["t"],
+        cluster_id="c1",
+        label="flaky_test",
+        confidence=0.9,
+        tags=["api"],
+        evidence=[{"source": "test", "ref": "t", "note": "history"}],
+        verification=verification,
+        rule="history_five_run_flaky",
+    )
+    scored = apply_confidence_and_guards(
+        verdict,
+        settings=ConfidenceSettings(),
+        abstain_below=0.5,
+    )
+    assert scored.label == "flaky_test"
+    assert scored.needs_human is False
 
 
 def test_every_rules_verdict_records_confidence_inputs() -> None:

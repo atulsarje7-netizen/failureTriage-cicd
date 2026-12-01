@@ -104,12 +104,35 @@ Collector unit tests use saved fixtures under `tests/triage/fixtures/`.
 
 `triage run --bundle` labels a saved bundle without a model. A whole-run outage (every executed test failed with the same connection or authentication error, or install failed before tests ran) becomes one `environment_issue`. Other failures are grouped by a normalised signature (exception type and first project frame, with line numbers and ids removed) inside each `flow_id`.
 
-The rules then apply the UI-versus-API matrix:
+### Labels
 
-- API and UI both fail on a flow: `product_bug` with `cross-layer`, unless the diff only changes tests.
-- UI fails and the API on that flow passes: `test_bug` for a missing selector, unless the diff only changes `app/web`, which is `product_bug`. A locator that resolved with the wrong text is an assertion, so a product diff makes it `product_bug`. A UI failure that saw HTTP 5xx while the API passed abstains. When login is an environment auth failure and the diff changes no product or test code, later UI failures are the same `environment_issue`.
-- API fails and the UI passes, or the UI did not run: `product_bug` when the diff changes product code, `test_bug` when it only changes tests.
-- A test that failed and then passed in the same run is `flaky_test`. A failure that has never passed is not labelled `flaky_test`; intermittent, order-dependent, and short-timeout failures abstain as `needs_human`.
+| Label | Meaning |
+| --- | --- |
+| `product_bug` | Real product defect. Rules only assign this when **API and UI both fail** on the same flow (`cross-layer`). |
+| `test_bug` | The test (or test-only diff) is wrong: e.g. broken selector with a non–product-UI-only diff, or API failure when the diff only changes tests. |
+| `flaky_test` | Intermittent failure under the **5-run rule on main** (see below). Same-run retries alone are not enough. |
+| `environment_issue` | Infra/config/auth/dependency outage (whole-run connection/auth failure, bad registry/image pull, login auth with no code change, and similar). |
+| `build_break` | Pre-test install, lint, or build broke because of a pin, lint, or Dockerfile change (fix on the PR; no draft bug). |
+| `needs_human` | Rules abstain: evidence is ambiguous (single-layer failure with a product diff, UI 5xx while API passed, budgets exceeded, etc.). |
+
+### History tags (5-run rule on main)
+
+For five consecutive runs on `main`/`master` (oldest → newest; run 5 = current failure):
+
+| Tag | Pattern | Meaning |
+| --- | --- | --- |
+| `flaky` / label `flaky_test` | ≥2 P↔F transitions, or current signature matches an earlier failure after a pass (e.g. `F → P → P → P → F`) | Unstable test; not treated as a new regression. |
+| `regression` | Clean break: `P → P → P → P → F` or `P → P → P → F → F` (no earlier failures in the window) | Newly broken after a green streak. |
+| `broken` | `F → F → F → F → F` | Continuously failing / unfixed. |
+
+These tags apply to the verdict for the test whose history matches the pattern; they are not spread to other tests on the same flow. The current run is counted once, even if its run ID is already present in history.
+
+### Layer matrix (how labels are chosen)
+
+- API and UI both fail on a flow: `product_bug` with `cross-layer` (this is the only rules path that labels `product_bug`).
+- UI fails and the API on that flow passes: `test_bug` for a missing selector when the diff is not product-UI-only; a product-UI-only selector miss abstains. Other single-layer UI failures with a product diff abstain — they are not auto-labelled `product_bug`. A UI failure that saw HTTP 5xx while the API passed abstains. When login is an environment auth failure and the diff changes no product or test code, later UI failures are the same `environment_issue`.
+- API fails and the UI passes, or the UI did not run: `test_bug` when the diff only changes tests; otherwise abstain (`needs_human`) rather than guessing `product_bug` from the diff alone.
+- Mixed same-SHA verify reruns can still support `flaky_test`; same-run fail-then-pass retries cannot.
 
 ```bash
 triage run --bundle bundles/local-evidence_bundle.json --out bundles/verdicts.json

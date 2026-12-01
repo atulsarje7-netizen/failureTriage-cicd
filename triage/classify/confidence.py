@@ -110,10 +110,15 @@ def compute_confidence(
 
 
 def has_flaky_rerun_evidence(verification: Verification | None) -> bool:
-    """Return whether same-run or same-SHA evidence can support flaky_test."""
+    """Return whether cross-run history or mixed same-SHA evidence supports flaky_test."""
     if verification is None:
         return False
-    if verification.same_run_retries:
+    if (
+        verification.history_passes is not None
+        and verification.history_failures is not None
+        and verification.history_passes >= 1
+        and verification.history_failures >= 1
+    ):
         return True
     attempts = verification.same_sha_attempts
     if not attempts:

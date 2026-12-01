@@ -180,7 +180,7 @@ def test_lint_and_docker_pull_stage_labels() -> None:
 
 
 def test_cross_layer_product_bug_and_recovered_flaky(fixtures_dir: Path) -> None:
-    """A checkout 500 on both layers is a product bug, and a recovered UI test is flaky."""
+    """A checkout 500 on both layers is a product bug; same-run recovery is not flaky."""
     api = JUnitParser().parse(fixtures_dir / "junit_api.xml")
     ui = PlaywrightJsonParser().parse(fixtures_dir / "playwright_results.json")
     bundle = _bundle(api + ui, changes=[_change("app/shop.py", "product")])
@@ -191,7 +191,7 @@ def test_cross_layer_product_bug_and_recovered_flaky(fixtures_dir: Path) -> None
     assert by_flow["checkout"] == ["product_bug", "product_bug"] or set(by_flow["checkout"]) == {
         "product_bug"
     }
-    assert "flaky_test" in by_flow["login"]
+    assert "flaky_test" not in by_flow.get("login", [])
     checkout = [item for item in report.verdicts if item.flow_id == "checkout"]
     assert all("cross-layer" in item.tags for item in checkout)
     for verdict in report.verdicts:
@@ -240,10 +240,14 @@ def test_layer_matrix_cases() -> None:
     tests_only = [_change("tests/api/test_orders.py", "test")]
     web = [_change("app/web/templates/checkout.html", "product_ui")]
 
-    assert _labels(_bundle([api_fail, ui_pass], product)) == ["product_bug"]
+    # Single-layer failures are not labelled product_bug from the diff alone.
+    assert _labels(_bundle([api_fail, ui_pass], product)) == ["needs_human"]
     assert _labels(_bundle([api_fail, ui_pass], tests_only)) == ["test_bug"]
-    assert _labels(_bundle([ui_fail, api_pass], web)) == ["product_bug"]
+    assert _labels(_bundle([ui_fail, api_pass], web)) == ["needs_human"]
     assert _labels(_bundle([ui_fail, api_pass], tests_only)) == ["test_bug"]
+    # Both layers failing is the only rules path to product_bug.
+    assert set(_labels(_bundle([api_fail, ui_fail], tests_only))) == {"product_bug"}
+    assert set(_labels(_bundle([api_fail, ui_fail], product))) == {"product_bug"}
 
     ui_5xx = ui_fail.model_copy(
         update={
@@ -253,8 +257,118 @@ def test_layer_matrix_cases() -> None:
     assert _labels(_bundle([ui_5xx, api_pass], tests_only)) == ["needs_human"]
 
 
+def test_history_five_run_flaky_pattern(tmp_path: Path) -> None:
+    """A 5-run P/F/P/F window on main labels the current failure flaky_test."""
+    from triage.store.history import HistoryStore
+
+    test_id = "tests/api/test_products.py::test_list_products"
+    store = HistoryStore(tmp_path / "history.db")
+    # Prior four runs + current failure => P F P F F (>= 2 transitions).
+    for index, status in enumerate(["passed", "failed", "passed", "failed"], start=1):
+        prior = build_bundle(
+            run=RunMetadata(run_id=f"run-{index}", source="local", branch="main"),
+            tests=[
+                Result(
+                    test_id=test_id,
+                    layer="api",
+                    flow_id="catalog",
+                    status=status,  # type: ignore[arg-type]
+                    file="tests/api/test_products.py",
+                    message="boom" if status == "failed" else None,
+                    stack=(
+                        'File "tests/api/test_products.py", line 1, in test_list_products\n'
+                        "AssertionError: boom"
+                        if status == "failed"
+                        else None
+                    ),
+                )
+            ],
+        )
+        store.record_bundle(prior)
+    current = Result(
+        test_id=test_id,
+        layer="api",
+        flow_id="catalog",
+        status="failed",
+        file="tests/api/test_products.py",
+        title="test_list_products",
+        message="AssertionError: intermittent catalog failure",
+        stack=(
+            'File "tests/api/test_products.py", line 1, in test_list_products\n'
+            "AssertionError: intermittent catalog failure"
+        ),
+    )
+    current_bundle = build_bundle(
+        run=RunMetadata(run_id="run-5", source="local", branch="main"),
+        tests=[current],
+        changes=[_change("tests/api/test_products.py", "test")],
+    )
+    report, _ = run_rules(current_bundle, TriageConfig(), history=store)
+    assert [item.label for item in report.verdicts] == ["flaky_test"]
+    assert report.verdicts[0].rule == "history_five_run_flaky"
+    assert report.verdicts[0].verification is not None
+    assert report.verdicts[0].verification.history_passes == 2
+    assert report.verdicts[0].verification.history_failures == 3
+    store.close()
+
+
+def test_history_five_run_regression_is_not_flaky(tmp_path: Path) -> None:
+    """A clean P->P->P->P->F break on main is tagged regression, not flaky_test."""
+    from triage.store.history import HistoryStore
+
+    test_id = "tests/api/test_orders.py::test_checkout"
+    store = HistoryStore(tmp_path / "history.db")
+    for index in range(1, 5):
+        store.record_bundle(
+            build_bundle(
+                run=RunMetadata(run_id=f"run-{index}", source="local", branch="main"),
+                tests=[
+                    Result(
+                        test_id=test_id,
+                        layer="api",
+                        flow_id="checkout",
+                        status="passed",
+                        file="tests/api/test_orders.py",
+                    )
+                ],
+            )
+        )
+    api = Result(
+        test_id=test_id,
+        layer="api",
+        flow_id="checkout",
+        status="failed",
+        file="tests/api/test_orders.py",
+        message="AssertionError: assert 500 == 201",
+    )
+    ui = Result(
+        test_id="checkout.spec.ts > checkout places an order",
+        layer="ui",
+        flow_id="checkout",
+        status="failed",
+        file="checkout.spec.ts",
+        message="Error: expect(locator).toBeVisible() failed",
+    )
+    report, _ = run_rules(
+        build_bundle(
+            run=RunMetadata(run_id="run-5", source="local", branch="main"),
+            tests=[api, ui],
+            changes=[_change("app/shop.py", "product")],
+        ),
+        TriageConfig(),
+        history=store,
+    )
+    assert set(item.label for item in report.verdicts) == {"product_bug"}
+    api_verdict = next(item for item in report.verdicts if api.test_id in item.test_ids)
+    ui_verdict = next(item for item in report.verdicts if ui.test_id in item.test_ids)
+    assert "regression" in api_verdict.tags
+    assert "regression" not in ui_verdict.tags
+    assert all("flaky_test" != item.label for item in report.verdicts)
+    store.close()
+
+
 def test_never_passed_is_not_flaky() -> None:
-    """An intermittent failure with no passing attempt abstains instead of flaky_test."""
+    """An intermittent failure with no history abstains; same-run recovery is ignored."""
     failed = Result(
         test_id="tests/api/test_products.py::test_list_products",
         layer="api",
@@ -277,7 +391,7 @@ def test_never_passed_is_not_flaky() -> None:
         title="alice can log in",
         message="Error: Timeout 5000ms exceeded.",
     )
-    assert _labels(_bundle([recovered])) == ["flaky_test"]
+    assert _labels(_bundle([recovered])) == []
 
 
 def test_payment_and_secret_without_a_diff_are_environment() -> None:
@@ -412,7 +526,9 @@ def test_login_auth_outage_covers_later_ui_assertions() -> None:
 
     product = [_change("app/security.py", "product")]
     product_labels = _labels(_bundle([catalog_api, catalog_ui, login_api, login_ui], product))
-    assert set(product_labels) == {"product_bug"}
+    # Login fails on both layers → product_bug; catalog UI-only abstains.
+    assert "product_bug" in product_labels
+    assert "needs_human" in product_labels
 
 
 def test_payment_failed_with_a_product_diff_stays_a_product_bug() -> None:
@@ -502,7 +618,9 @@ def test_runner_launch_and_short_timeout() -> None:
     )
     labels = _labels(_bundle([launch, api], [_change("app/shop.py", "product")]))
     assert "environment_issue" in labels
-    assert "product_bug" in labels
+    # API-only checkout failure abstains; product_bug needs both layers.
+    assert "needs_human" in labels
+    assert "product_bug" not in labels
 
     late = Result(
         test_id="checkout.spec.ts > late checkout banner",

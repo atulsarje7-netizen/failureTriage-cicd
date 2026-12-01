@@ -8,9 +8,10 @@ from triage.collect.assemble import build_bundle
 from triage.report.draft import draft_reports
 from triage.schemas.bundle import RunMetadata
 from triage.schemas.bundle import TestResult as EvidenceTestResult
+from triage.schemas.history import FlakinessScore
 from triage.schemas.verdict import EvidenceCitation, Verdict, VerdictReport
 from triage.signals.signature import signature_parts
-from triage.store.history import HistoryStore, flakiness_score
+from triage.store.history import HistoryStore, flakiness_score, is_inconsistent_history
 
 
 def test_flakiness_score_formula() -> None:
@@ -19,6 +20,25 @@ def test_flakiness_score_formula() -> None:
     assert flakiness_score(0, 10) == 0.0
     assert flakiness_score(5, 5) == 0.5
     assert flakiness_score(0, 0) == 0.0
+
+
+def test_inconsistent_history_needs_both_outcomes() -> None:
+    """Legacy score helper still requires prior passes and failures."""
+    assert is_inconsistent_history(
+        FlakinessScore(
+            test_id="t",
+            passes=2,
+            failures=1,
+            total_runs=3,
+            score=1 / 3,
+        )
+    )
+    assert not is_inconsistent_history(
+        FlakinessScore(test_id="t", passes=3, failures=0, total_runs=3, score=0.0)
+    )
+    assert not is_inconsistent_history(
+        FlakinessScore(test_id="t", passes=0, failures=2, total_runs=2, score=0.0)
+    )
 
 
 def test_history_records_outcomes_and_scores(tmp_path: Path) -> None:

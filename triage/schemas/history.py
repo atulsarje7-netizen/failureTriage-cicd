@@ -4,11 +4,14 @@ from __future__ import annotations
 
 from typing import Literal
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 HISTORY_SCHEMA_VERSION = "1"
+FIVE_RUN_WINDOW = 5
 
 HistoryOutcome = Literal["passed", "failed", "flaky", "skipped", "other"]
+FiveRunPattern = Literal["flaky", "regression", "broken", "insufficient"]
+PassFail = Literal["P", "F"]
 
 
 class TestOutcomeRecord(BaseModel):
@@ -34,6 +37,19 @@ class FlakinessScore(BaseModel):
     total_runs: int
     score: float
     recommend_quarantine: bool = False
+
+
+class FiveRunAssessment(BaseModel):
+    """Result of the 5-run main-branch pattern for one failing test."""
+
+    schema_version: str = HISTORY_SCHEMA_VERSION
+    test_id: str
+    pattern: FiveRunPattern
+    sequence: list[PassFail] = Field(default_factory=list)
+    transitions: int = 0
+    signature_repeat: bool = False
+    passes: int = 0
+    failures: int = 0
 
 
 class SignatureRecurrence(BaseModel):

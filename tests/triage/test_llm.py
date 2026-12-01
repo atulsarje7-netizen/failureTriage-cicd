@@ -43,7 +43,7 @@ class ScriptedClient:
 
 
 def _bundle() -> EvidenceBundle:
-    """Build a tiny failed API bundle for LLM tests."""
+    """Build a tiny both-layers failure bundle for decisive product_bug LLM tests."""
     return build_bundle(
         run=RunMetadata(run_id="t1", source="local"),
         tests=[
@@ -59,7 +59,8 @@ def _bundle() -> EvidenceBundle:
                 test_id="tests/ui/checkout.spec.ts > places order",
                 layer="ui",
                 flow_id="checkout",
-                status="passed",
+                status="failed",
+                message="Error: expect(locator).toBeVisible() failed",
                 file="tests/ui/checkout.spec.ts",
             ),
         ],
@@ -240,6 +241,7 @@ def test_run_llm_uses_submit_when_rules_abstain() -> None:
 def test_run_llm_keeps_rule_decisions_and_limits_model_to_ambiguous_tests() -> None:
     """The model cannot duplicate or replace a decision already made by rules."""
     clear_id = "tests/api/test_orders.py::test_checkout"
+    clear_ui = "tests/ui/checkout.spec.ts > places order"
     ambiguous_id = "tests/ui/login.spec.ts > login"
     bundle = build_bundle(
         run=RunMetadata(run_id="mixed", source="local"),
@@ -250,6 +252,13 @@ def test_run_llm_keeps_rule_decisions_and_limits_model_to_ambiguous_tests() -> N
                 flow_id="checkout",
                 status="failed",
                 message="assert 500 == 201",
+            ),
+            Result(
+                test_id=clear_ui,
+                layer="ui",
+                flow_id="checkout",
+                status="failed",
+                message="Error: expect(locator).toBeVisible() failed",
             ),
             Result(
                 test_id="tests/api/test_auth.py::test_login",
@@ -316,8 +325,9 @@ def test_run_llm_keeps_rule_decisions_and_limits_model_to_ambiguous_tests() -> N
     report, _trace = run_llm(bundle, TriageConfig(), client)
 
     by_id = {verdict.test_id: verdict for verdict in report.verdicts}
-    assert set(by_id) == {clear_id, ambiguous_id}
+    assert set(by_id) == {clear_id, clear_ui, ambiguous_id}
     assert by_id[clear_id].label == "product_bug"
+    assert by_id[clear_ui].label == "product_bug"
     assert by_id[ambiguous_id].label == "environment_issue"
 
 
